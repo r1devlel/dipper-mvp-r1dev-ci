@@ -15,6 +15,9 @@ jobs:
     name: dipper / 4.19 MVP_r1dev
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    env:
+      # Keep setlocalversion from appending "+" on a dirty/no-tag tree.
+      LOCALVERSION: ""
 
     steps:
       - name: Checkout kernel source
