@@ -48,6 +48,9 @@ jobs:
         working-directory: kernel
         run: |
           set -euxo pipefail
+          # MVP_r1dev must report exactly 4.19.325-MVP_r1dev, without
+          # the CIP/ST suffixes or the automatic -g<commit> suffix.
+          rm -f localversion-cip localversion-st
           make O=out ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- \
             vendor/sdm845-perf_defconfig
           scripts/kconfig/merge_config.sh -m -O out out/.config \
@@ -57,6 +60,7 @@ jobs:
             -d LTO_CLANG \
             -d CFI_CLANG \
             -d CC_WERROR \
+            -d LOCALVERSION_AUTO \
             --set-str LOCALVERSION "-MVP_r1dev" \
             -e TCP_CONG_ADVANCED \
             -e TCP_CONG_CUBIC \
@@ -148,6 +152,10 @@ jobs:
           ! grep -q '^CONFIG_CFI_CLANG=y' out/.config
           ! grep -q '^CONFIG_CC_WERROR=y' out/.config
           grep -q '^CONFIG_LOCALVERSION="-MVP_r1dev"' out/.config
+          grep -q '^# CONFIG_LOCALVERSION_AUTO is not set' out/.config
+          test ! -e localversion-cip
+          test ! -e localversion-st
+          test "$(make O=out ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- -s kernelrelease)" = "4.19.325-MVP_r1dev"
           grep -q '^CONFIG_TCP_CONG_ADVANCED=y' out/.config
           grep -q '^CONFIG_TCP_CONG_BBR=y' out/.config
           grep -q '^CONFIG_TCP_CONG_CUBIC=y' out/.config
