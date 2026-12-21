@@ -1,0 +1,173 @@
+name: Build dipper 4.19 MVP_r1dev
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dipper-mvp-r1dev
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: dipper / 4.19 MVP_r1dev
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          repository: r1devlel/android_kernel_xiaomi_sdm845
+          ref: dipper-4.19-ufsmq-mvp-r1dev
+          path: kernel
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        working-directory: kernel
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates clang cpio \
+            device-tree-compiler flex gcc-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi git libelf-dev liblz4-dev \
+            libncurses-dev libssl-dev libzstd-dev lld llvm make \
+            pkg-config python3 rsync wget xz-utils zip zlib1g-dev zstd
+
+      - name: Verify toolchain
+        working-directory: kernel
+        run: |
+          clang --version
+          ld.lld --version
+          aarch64-linux-gnu-gcc --version | head -1
+          aarch64-linux-gnu-as --version | head -1
+
+      - name: Configure dipper config
+        working-directory: kernel
+        run: |
+          set -euxo pipefail
+          make O=out ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- \
+            vendor/sdm845-perf_defconfig
+          scripts/kconfig/merge_config.sh -m -O out out/.config \
+            arch/arm64/configs/vendor/xiaomi/sdm845-common.config \
+            arch/arm64/configs/vendor/xiaomi/dipper.config
+          scripts/config --file out/.config \
+            -d LTO_CLANG \
+            -d CFI_CLANG \
+            -d CC_WERROR \
+            --set-str LOCALVERSION "-MVP_r1dev" \
+            -e TCP_CONG_ADVANCED \
+            -e TCP_CONG_CUBIC \
+            -e TCP_CONG_BBR \
+            -e DEFAULT_BBR \
+            -d DEFAULT_CUBIC \
+            -e NET_SCH_FQ \
+            -e NET_SCH_FQ_CODEL \
+            -e NET_SCH_CAKE
+          make O=out ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- \
+            olddefconfig
+
+          rm -rf .config include/config
+
+          echo "--- key config ---"
+          grep -E '^CONFIG_(MACH_XIAOMI_E1N|MACH_XIAOMI_SDM845|PSTORE_RAM|QCA_CLD_WLAN|TOUCHSCREEN_ST_FTS_V521|BUILD_ARM64_APPENDED_DTB_IMAGE)=' out/.config || true
+          echo "--- restored options ---"
+          grep -E '^CONFIG_(RELR|SHADOW_CALL_STACK|KFENCE|RD_LZ4|INITRAMFS_IGNORE_SKIP_FLAG)=' out/.config || true
+          echo "--- LTO/CFI ---"
+          grep -E '^CONFIG_(LTO|CFI)' out/.config || true
+
+      - name: Build DTBs
+        working-directory: kernel
+        run: |
+          set -o pipefail
+          make O=out ARCH=arm64 LLVM=1 HOSTCC=gcc CROSS_COMPILE=aarch64-linux-gnu- \
+            KCFLAGS=-Wno-error -j"$(nproc)" dtbs 2>&1 | tee build-dtbs.log
+
+      - name: Build kernel
+        working-directory: kernel
+        run: |
+          set -o pipefail
+          make O=out ARCH=arm64 LLVM=1 HOSTCC=gcc CROSS_COMPILE=aarch64-linux-gnu- \
+            KCFLAGS=-Wno-error -j"$(nproc)" Image.gz-dtb 2>&1 | tee build-kernel.log
+
+      - name: Verify build outputs
+        working-directory: kernel
+        run: |
+          set -euxo pipefail
+          test -s out/arch/arm64/boot/Image.gz-dtb
+          test -s out/arch/arm64/boot/Image.gz
+          python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          image_gz = Path("out/arch/arm64/boot/Image.gz").read_bytes()
+          combined = Path("out/arch/arm64/boot/Image.gz-dtb").read_bytes()
+          assert combined.startswith(image_gz), "Image.gz-dtb does not start with Image.gz"
+          dtb = combined[len(image_gz):]
+          expected_sha256 = "54c537e294bc5f3f238db98dae253a53f22389a791d1c29adf7785debfb5a3e1"
+          assert len(dtb) == 5432398, len(dtb)
+          assert hashlib.sha256(dtb).hexdigest() == expected_sha256, "appended DTB differs from boot-tested ZC blob"
+          order = [
+              "dipper-p1-v2.1-gb",
+              "dipper-p1.1-v2.1",
+              "dipper-p1-v2-gb",
+              "dipper-p2-v2.1",
+              "dipper-p1-v2-cn",
+              "dipper-p2-v2",
+              "dipper-p1-v2.1-cn",
+              "dipper-p0-v2.1",
+              "dipper-mp-v2",
+              "dipper-mp-v2.1",
+              "dipper-p0-v2",
+              "dipper-p1.1-v2",
+          ]
+          dtb_dir = Path("out/arch/arm64/boot/dts/xiaomi/dipper")
+          generated = b"".join((dtb_dir / f"{name}.dtb").read_bytes() for name in order)
+          assert generated == dtb, "generated DTBs do not reproduce boot-tested ZC blob"
+          offset = 0
+          count = 0
+          while offset < len(dtb):
+              assert dtb[offset:offset + 4] == b"\xd0\x0d\xfe\xed", f"bad FDT magic at {offset}"
+              size = int.from_bytes(dtb[offset + 4:offset + 8], "big")
+              assert size >= 40 and offset + size <= len(dtb), f"bad FDT size at {offset}"
+              offset += size
+              count += 1
+          assert offset == len(dtb) and count == 12, (offset, len(dtb), count)
+          print(f"verified appended DTB from generated DTS: {len(dtb)} bytes, {count} FDTs, sha256 {expected_sha256}")
+          PY
+          ! strings out/arch/arm64/boot/Image.gz-dtb | grep -q 'ramoops@b0000000'
+          grep -q '^CONFIG_PSTORE_RAM=y' out/.config
+          grep -q '^CONFIG_RELR=y' out/.config
+          grep -q '^CONFIG_SHADOW_CALL_STACK=y' out/.config
+          grep -q '^CONFIG_KFENCE=y' out/.config
+          grep -q '^CONFIG_RD_LZ4=y' out/.config
+          grep -q '^CONFIG_INITRAMFS_IGNORE_SKIP_FLAG=y' out/.config
+          ! grep -q '^CONFIG_LTO_CLANG=y' out/.config
+          ! grep -q '^CONFIG_CFI_CLANG=y' out/.config
+          ! grep -q '^CONFIG_CC_WERROR=y' out/.config
+          grep -q '^CONFIG_LOCALVERSION="-MVP_r1dev"' out/.config
+          grep -q '^CONFIG_TCP_CONG_ADVANCED=y' out/.config
+          grep -q '^CONFIG_TCP_CONG_BBR=y' out/.config
+          grep -q '^CONFIG_TCP_CONG_CUBIC=y' out/.config
+          grep -q '^CONFIG_DEFAULT_TCP_CONG="bbr"' out/.config
+          grep -q '^CONFIG_NET_SCH_FQ=y' out/.config
+          grep -q '^CONFIG_NET_SCH_FQ_CODEL=y' out/.config
+          grep -q '^CONFIG_NET_SCH_CAKE=y' out/.config
+          cp out/.config config-MVP_r1dev.txt
+          ls -lh out/arch/arm64/boot/Image.gz out/arch/arm64/boot/Image.gz-dtb
+
+      - name: Upload kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dipper-4.19.325-MVP_r1dev
+          path: |
+            kernel/out/arch/arm64/boot/Image.gz-dtb
+            kernel/out/arch/arm64/boot/Image.gz
+            kernel/out/arch/arm64/boot/dts/xiaomi/dipper/*.dtb
+            kernel/out/.config
+            kernel/config-MVP_r1dev.txt
+            kernel/build-dtbs.log
+            kernel/build-kernel.log
+          if-no-files-found: error
